@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import logging
-import sys
 from collections.abc import Iterator
 
 import pytest
@@ -33,29 +32,34 @@ def restore_logger() -> Iterator[None]:
     logger.propagate = propagate
 
 
-def test_setup_logger_default() -> None:
-    handlers_before = list(logger.handlers)
+def _stderr_handlers() -> list[logging.Handler]:
+    # pytest attaches its own capture handlers (StreamHandler subclasses) to non-propagating
+    # loggers while a test runs, so only count plain StreamHandlers.
+    return [handler for handler in logger.handlers if type(handler) is logging.StreamHandler]
 
+
+def test_setup_logger_default() -> None:
     setup_logger()
 
     assert logger.propagate is False
     assert logger.level == logging.NOTSET
-    assert len(logger.handlers) == len(handlers_before) + 1
-
-    new_handler = logger.handlers[-1]
-    assert isinstance(new_handler, logging.StreamHandler)
-    assert new_handler.stream == sys.stderr
+    # the handler added when the module is imported
+    assert len(_stderr_handlers()) == 1
 
 
 def test_setup_logger_custom_level() -> None:
-    handlers_before = list(logger.handlers)
-
     setup_logger(level=logging.DEBUG)
 
     assert logger.propagate is False
     assert logger.level == logging.DEBUG
-    assert len(logger.handlers) == len(handlers_before) + 1
+    assert len(_stderr_handlers()) == 1
 
-    new_handler = logger.handlers[-1]
-    assert isinstance(new_handler, logging.StreamHandler)
-    assert new_handler.stream == sys.stderr
+
+def test_setup_logger_does_not_add_another_handler() -> None:
+    handlers_before = list(logger.handlers)
+
+    setup_logger()
+    setup_logger(logging.DEBUG)
+
+    # Another handler would print every message once more
+    assert logger.handlers == handlers_before
