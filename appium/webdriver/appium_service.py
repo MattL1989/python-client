@@ -12,14 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import http.client
 import os
 import re
 import shutil
+import ssl
 import subprocess as sp
 import sys
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
-from ipaddress import AddressValueError, IPv6Address
+from http import HTTPStatus
+from ipaddress import IPv6Address, ip_address
 from typing import Any
 
 from selenium.webdriver.remote.remote_connection import urllib3
@@ -70,7 +75,8 @@ class AppiumService:
             stderr (int): Check the documentation for subprocess.Popen for more details.
                 The default value is subprocess.DEVNULL on Windows and subprocess.PIPE on other platforms.
             timeout_ms (int): The maximum time to wait until Appium process starts listening
-                for HTTP connections. If set to zero or a negative number then no wait will be applied.
+                for HTTP connections. A successful status response received at or after the deadline
+                counts as a timeout. A zero or negative value skips the check.
                 60000 ms by default.
             main_script (str): The full path to the main Appium executable
                 (usually located at build/lib/main.js). If not set
@@ -113,6 +119,7 @@ class AppiumService:
                     server_url,
                     timeout=timeout_ms / 1000,
                     custom_validator=self._assert_is_running,
+                    verify_certificate=False,
                 ):
                     error_msg = (
                         f'Appium server has started but is not listening on {server_url} '
@@ -206,6 +213,7 @@ class AppiumService:
                 _make_server_url(self._cmd),
                 timeout=STATE_CHECK_INTERVAL_MS / 100.0,  # 5 seconds
                 custom_validator=self._assert_is_running,
+                verify_certificate=False,
             )
         except AppiumStartupError:
             return False
@@ -215,7 +223,13 @@ class AppiumService:
             raise AppiumStartupError()
 
 
-def is_service_listening(url: str, timeout: float = 5, custom_validator: Callable[[], None] | None = None) -> bool:
+def is_service_listening(
+    url: str,
+    timeout: float = 5,
+    custom_validator: Callable[[], None] | None = None,
+    *,
+    verify_certificate: bool = True,
+) -> bool:
     """
     Check if the service is running
 
@@ -223,24 +237,84 @@ def is_service_listening(url: str, timeout: float = 5, custom_validator: Callabl
         url: Full server url
         timeout: Timeout in float seconds
         custom_validator: Custom callable method to be executed upon each validation loop before the timeout happens
+        verify_certificate: Whether to verify the server certificate for HTTPS urls. Set it to False to detect
+            a local server that uses a self-signed certificate.
 
     Returns:
-        True if Appium server is running before the timeout
+        True only if a successful status response is received before the deadline.
+        A response received at or after the deadline returns False, even if the request started earlier.
     """
-    time_started_sec = time.perf_counter()
-    conn = urllib3.PoolManager(timeout=1.0)
-    while time.perf_counter() < time_started_sec + timeout:
+    deadline = time.perf_counter() + timeout
+    # The polling loop handles retries. Keep redirect handling, but don't let
+    # connection retries or Retry-After sleeps consume the startup timeout.
+    retries = urllib3.Retry.DEFAULT.new(connect=0, read=0, other=0, respect_retry_after_header=False)
+    conn = urllib3.PoolManager(retries=retries)
+    skip_verification = not verify_certificate and url.lower().startswith('https://')
+    while time.perf_counter() < deadline:
         if custom_validator is not None:
             custom_validator()
-        # noinspection PyUnresolvedReferences
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            break
+        request_timeout = min(1.0, remaining)
         try:
-            resp = conn.request('GET', url)
-            if resp.status < HTTP_STATUS_ERROR:
-                return True
+            if skip_verification:
+                status = _get_status_without_verification(url, request_timeout)
+            else:
+                status = conn.request('GET', url, timeout=urllib3.Timeout(total=request_timeout)).status
+            if status < HTTP_STATUS_ERROR:
+                return time.perf_counter() < deadline
         except urllib3.exceptions.HTTPError:
             pass
-        time.sleep(STATE_CHECK_INTERVAL_MS / 1000.0)
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            break
+        time.sleep(min(STATE_CHECK_INTERVAL_MS / 1000.0, remaining))
     return False
+
+
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow 308 redirects on Python 3.10 too, where urllib does not support them yet."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> urllib.request.Request | None:
+        if code == HTTPStatus.PERMANENT_REDIRECT:
+            # 307 and 308 are followed in the same way, but Python 3.10 only accepts 307 here
+            code = HTTPStatus.TEMPORARY_REDIRECT
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _get_status_without_verification(url: str, timeout: float) -> int:
+    """Get the response status of an HTTPS url without verifying the server certificate.
+
+    urllib3 emits InsecureRequestWarning for such requests, and hiding it would change
+    the warning filters of the whole process. The standard library does not emit it.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(
+        # Ignore the proxy environment variables, as urllib3.PoolManager does
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=context),
+        _RedirectHandler(),
+    )
+    try:
+        # urllib does not percent-encode the url itself
+        with opener.open(urllib3.util.parse_url(url).url, timeout=timeout) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        with e:
+            if e.code in urllib3.HTTPResponse.REDIRECT_STATUSES and e.headers.get('Location'):
+                # The redirect could not be followed, for example because of a redirect loop
+                raise urllib3.exceptions.HTTPError(str(e)) from e
+            # urllib also raises for responses that are not redirected any further, like 304
+            return e.code
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise urllib3.exceptions.HTTPError(str(e)) from e
 
 
 def get_node() -> str:
@@ -315,18 +389,29 @@ def _parse_protocol(args: list[str]) -> str:
 
 
 def _make_status_path(args: list[str]) -> str:
-    base_path = _parse_base_path(args)
-    return STATUS_URL if base_path == DEFAULT_BASE_PATH else f'{re.sub(r"/+$", "", base_path)}{STATUS_URL}'
+    base_path = re.sub(r'/+$', '', _parse_base_path(args))
+    # The server adds a missing leading slash, so `--base-path wd/hub` serves /wd/hub
+    if base_path and not base_path.startswith('/'):
+        base_path = f'/{base_path}'
+    return f'{base_path}{STATUS_URL}'
 
 
 def _make_server_url(args: list[str]) -> str:
     host = _parse_host(args)
     try:
-        IPv6Address(host)
-    except AddressValueError:
+        address = ip_address(host)
+    except ValueError:
         pass
     else:
-        host = f'[{host}]'
+        if isinstance(address, IPv6Address) and address.ipv4_mapped is not None and address.ipv4_mapped.is_unspecified:
+            # ::ffff:0.0.0.0 is the IPv4 wildcard, so the server listens on IPv4 interfaces only
+            address = address.ipv4_mapped
+        if address.is_unspecified:
+            # A server listening on all interfaces (0.0.0.0 or ::) answers on the loopback address,
+            # while Windows refuses a connection to the unspecified address itself
+            host = '::1' if isinstance(address, IPv6Address) else '127.0.0.1'
+        if isinstance(address, IPv6Address):
+            host = f'[{host}]'
     return f'{_parse_protocol(args)}://{host}:{_parse_port(args)}{_make_status_path(args)}'
 
 
