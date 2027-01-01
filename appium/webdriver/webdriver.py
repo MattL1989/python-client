@@ -14,6 +14,7 @@
 
 import copy
 from collections.abc import Callable, Generator
+from ipaddress import AddressValueError, IPv6Address
 from typing import TYPE_CHECKING, Any
 
 from selenium.common.exceptions import (
@@ -22,12 +23,14 @@ from selenium.common.exceptions import (
     WebDriverException,
 )
 from selenium.webdriver.remote.command import Command as RemoteCommand
+from selenium.webdriver.remote.errorhandler import ErrorHandler
 from selenium.webdriver.remote.remote_connection import RemoteConnection
 
 # `selenium.webdriver.Remote` could be used instead, but Pyright wouldn't locate the class properly.
 from selenium.webdriver.remote.webdriver import WebDriver as Remote
 from typing_extensions import Self
 
+from appium.common.helper import strip_trailing_slash
 from appium.common.logger import logger
 from appium.options.common.base import APPIUM_PREFIX, AppiumOptions
 
@@ -214,6 +217,16 @@ def _get_remote_connection_and_client_config(
     return (AppiumConnection(client_config=new_client_config), new_client_config)
 
 
+def _format_url_host(host: Any) -> str:
+    """Wraps an IPv6 address in brackets, as a URL requires, and leaves other hosts as they are."""
+    host = str(host)
+    try:
+        IPv6Address(host)
+    except AddressValueError:
+        return host
+    return f'[{host}]'
+
+
 def _get_direct_connect_value(caps: dict[str, Any], key: str) -> Any:
     for candidate in (f'{APPIUM_PREFIX}{key}', key):
         value = caps.get(candidate)
@@ -283,7 +296,8 @@ class WebDriver(
 
         self._add_commands()
 
-        self.error_handler = MobileErrorHandler()
+        if type(self.error_handler) is ErrorHandler:
+            self.error_handler = MobileErrorHandler()
 
         effective_client_config = self.command_executor.client_config
         if (
@@ -296,6 +310,17 @@ class WebDriver(
         self._absent_extensions: set[str] = set()
 
         self._extensions = extensions or []
+        try:
+            self._register_extensions()
+        except Exception:
+            if _existing_session is None:
+                try:
+                    super().quit()
+                except Exception:
+                    logger.warning('Failed to quit session after extension registration failed', exc_info=True)
+            raise
+
+    def _register_extensions(self) -> None:
         for extension in self._extensions:
             instance = extension(self.execute)
             method_name = instance.method_name()
@@ -366,10 +391,11 @@ class WebDriver(
             return
 
         protocol = values[direct_protocol]
-        hostname = values[direct_host]
+        hostname = _format_url_host(values[direct_host])
         port = values[direct_port]
         path = values[direct_path]
-        executor = f'{protocol}://{hostname}:{port}{path}'
+        # The path can be a bare '/'.
+        executor = strip_trailing_slash(f'{protocol}://{hostname}:{port}{path}')
 
         logger.debug('Updated request endpoint to %s', executor)
 
@@ -402,6 +428,8 @@ class WebDriver(
             browser_profile: Browser profile
         """
         self._supports_get_session = True
+        if type(self.error_handler) is ErrorHandler:
+            self.error_handler = MobileErrorHandler()
         if self._existing_session is not None:
             self.session_id, self.caps = self._existing_session
             self._existing_session = None
